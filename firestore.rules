@@ -1,0 +1,83 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin'
+      );
+    }
+
+    function isAuthor() {
+      return isSignedIn() && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['admin', 'author'];
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    // --- Users ---
+    match /users/{userId} {
+      allow read: if isSignedIn();
+      allow create: if isOwner(userId) && 
+                      request.resource.data.role == 'reader'; // Default role
+      allow update: if isOwner(userId) && 
+                      request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'photoURL', 'bio']);
+      allow update: if isAdmin();
+    }
+
+    // --- Posts ---
+    function isValidPost(data) {
+      return data.title is string && data.title.size() <= 200 &&
+             data.slug is string && data.slug.size() <= 200 &&
+             data.content is string && data.content.size() <= 50000 &&
+             data.status in ['draft', 'published'] &&
+             data.authorId == request.auth.uid;
+    }
+
+    match /posts/{postId} {
+      allow read: if resource.data.status == 'published' || isOwner(resource.data.authorId) || isAdmin();
+      allow create: if isAuthor() && isValidPost(request.resource.data) && request.resource.data.createdAt == request.time;
+      allow update: if (isOwner(resource.data.authorId) || isAdmin()) && 
+                      isValidPost(request.resource.data) &&
+                      request.resource.data.updatedAt == request.time &&
+                      request.resource.data.authorId == resource.data.authorId;
+      allow delete: if isOwner(resource.data.authorId) || isAdmin();
+
+      // Comments subcollection
+      match /comments/{commentId} {
+        allow read: if true;
+        allow create: if isSignedIn() && 
+                        request.resource.data.postId == postId &&
+                        request.resource.data.authorId == request.auth.uid &&
+                        request.resource.data.createdAt == request.time;
+        allow delete: if isOwner(resource.data.authorId) || isAdmin() || isOwner(get(/databases/$(database)/documents/posts/$(postId)).data.authorId);
+      }
+    }
+
+    // --- Categories ---
+    match /categories/{categoryId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // --- Admins collection (Optional helper for faster checks) ---
+    match /admins/{adminId} {
+      allow read: if isAdmin();
+    }
+  }
+}
